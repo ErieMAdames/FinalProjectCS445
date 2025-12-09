@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """
 Interactive depth-based foreground / midground / background masking GUI.
-
-Requirements:
-    pip install numpy opencv-python matplotlib
-Usage:
-    python depth_gui.py --image path/to/image.png --depth path/to/depth.npy
-    # or depth as png/jpg:
-    python depth_gui.py --image img.png --depth depth.png
 """
 
 import argparse
 import os
-
+import sys
+import signal
 import cv2
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider, CheckButtons
 
 
+def safe_delete_download_figure():
+    """Delete ~/Downloads/Figure_1.png if it exists."""
+    try:
+        fig_path = os.path.expanduser("~/Downloads/Figure_1.png")
+        if os.path.exists(fig_path):
+            os.remove(fig_path)
+    except Exception:
+        pass
+
+
 def load_image(image_path):
-    """Load an RGB image (using OpenCV under the hood)."""
     img_bgr = cv2.imread(image_path, cv2.IMREAD_COLOR)
     if img_bgr is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
@@ -29,9 +32,6 @@ def load_image(image_path):
 
 
 def load_depth(depth_path, target_shape=None):
-    """
-    Load depth map from .npy or image file and normalize it to [0, 1].
-    """
     ext = os.path.splitext(depth_path)[1].lower()
     if ext == ".npy":
         depth = np.load(depth_path)
@@ -45,48 +45,30 @@ def load_depth(depth_path, target_shape=None):
 
     depth = np.asarray(depth, dtype=np.float32)
 
-    # Resize if needed
     if target_shape is not None and depth.shape != target_shape:
-        depth = cv2.resize(
-            depth,
-            (target_shape[1], target_shape[0]),
-            interpolation=cv2.INTER_LINEAR,
-        )
+        depth = cv2.resize(depth, (target_shape[1], target_shape[0]), interpolation=cv2.INTER_LINEAR)
 
-    # Normalize to [0, 1]
     d_min = np.min(depth)
     d_max = np.max(depth)
     if d_max > d_min:
-        depth_norm = (depth - d_min) / (d_max - d_min)
-    else:
-        depth_norm = np.zeros_like(depth, dtype=np.float32)
-
-    return depth_norm
+        return (depth - d_min) / (d_max - d_min)
+    return np.zeros_like(depth, dtype=np.float32)
 
 
 def compute_masks(depth_norm, t1, t2, invert_depth=False):
-    """
-    Compute boolean masks for foreground, midground, background.
-    """
     if t1 > t2:
         t1, t2 = t2, t1
 
-    if invert_depth:
-        depth_used = depth_norm
-    else:
-        depth_used = 1.0 - depth_norm
+    depth_used = depth_norm if invert_depth else 1.0 - depth_norm
 
-    fg_mask = depth_used <= t1
-    mg_mask = (depth_used > t1) & (depth_used <= t2)
-    bg_mask = depth_used > t2
+    fg = depth_used <= t1
+    mg = (depth_used > t1) & (depth_used <= t2)
+    bg = depth_used > t2
 
-    return fg_mask, mg_mask, bg_mask
+    return fg, mg, bg
 
 
 def make_overlay(image_rgb, fg_mask, mg_mask, bg_mask, alpha=0.5):
-    """
-    Make an RGB overlay where FG = red, MG = green, BG = blue.
-    """
     color_fg = np.array([1.0, 0.0, 0.0], dtype=np.float32)
     color_mg = np.array([0.0, 1.0, 0.0], dtype=np.float32)
     color_bg = np.array([0.0, 0.0, 1.0], dtype=np.float32)
@@ -102,55 +84,39 @@ def make_overlay(image_rgb, fg_mask, mg_mask, bg_mask, alpha=0.5):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Interactive depth-based foreground/midground/background masking GUI."
-    )
-    parser.add_argument("--image", required=True, help="Path to RGB image.")
-    parser.add_argument(
-        "--depth",
-        required=True,
-        help="Path to depth map (MiDaS .npy or single-channel image).",
-    )
-    parser.add_argument(
-        "--alpha",
-        type=float,
-        default=0.5,
-        help="Overlay strength (0-1, default 0.5).",
-    )
-    parser.add_argument(
-        "--preview-scale",
-        type=float,
-        default=0.05,
-        help="Downscale factor for GUI previews (default 0.25). Full res masks are still saved.",
-    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--depth", required=True)
+    parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--preview-scale", type=float, default=0.25)
     args = parser.parse_args()
 
     # ------------------------------------------------------------
-    # Load full-size image + depth
+    # Delete ~/Downloads/Figure_1.png BEFORE doing anything else
+    # ------------------------------------------------------------
+    safe_delete_download_figure()
+
+    # ------------------------------------------------------------
+    # Load full resolution data
     # ------------------------------------------------------------
     image_rgb = load_image(args.image)
     depth_norm = load_depth(args.depth, target_shape=image_rgb.shape[:2])
 
     # ------------------------------------------------------------
-    # Create downsampled preview versions
+    # Preview images (downsampled)
     # ------------------------------------------------------------
     scale = args.preview_scale
     H, W = image_rgb.shape[:2]
-    prev_W = int(W * scale)
-    prev_H = int(H * scale)
+    prev_W, prev_H = int(W * scale), int(H * scale)
 
     preview_image = cv2.resize(image_rgb, (prev_W, prev_H), interpolation=cv2.INTER_AREA)
     preview_depth = cv2.resize(depth_norm, (prev_W, prev_H), interpolation=cv2.INTER_AREA)
 
-    # Initial values
-    t1_init = 0.3
-    t2_init = 0.7
+    # Initial thresholds
+    t1_init, t2_init = 0.3, 0.7
 
-    fg_prev, mg_prev, bg_prev = compute_masks(
-        preview_depth, t1_init, t2_init, invert_depth=False
-    )
-
-    overlay = make_overlay(preview_image, fg_prev, mg_prev, bg_prev, alpha=args.alpha)
+    fg_p, mg_p, bg_p = compute_masks(preview_depth, t1_init, t2_init, invert_depth=False)
+    overlay = make_overlay(preview_image, fg_p, mg_p, bg_p, alpha=args.alpha)
 
     # ------------------------------------------------------------
     # GUI Setup
@@ -159,7 +125,6 @@ def main():
     plt.subplots_adjust(left=0.1, bottom=0.25)
 
     ax_img, ax_depth, ax_seg = axes
-
     ax_img.set_title("Original (preview)")
     ax_img.axis("off")
     ax_img.imshow(preview_image)
@@ -173,10 +138,8 @@ def main():
     ax_seg.axis("off")
     seg_im = ax_seg.imshow(overlay)
 
-    # Sliders
     ax_t1 = plt.axes([0.1, 0.15, 0.8, 0.03])
     ax_t2 = plt.axes([0.1, 0.10, 0.8, 0.03])
-
     slider_t1 = Slider(ax_t1, "Foreground / Mid", 0.0, 1.0, valinit=t1_init)
     slider_t2 = Slider(ax_t2, "Mid / Background", 0.0, 1.0, valinit=t2_init)
 
@@ -184,67 +147,87 @@ def main():
     check = CheckButtons(ax_check, ["Invert depth"], [False])
     state = {"invert": False}
 
-    # Update preview
+    # ------------------------------------------------------------
+    # SAVE MASKS (full resolution)
+    # ------------------------------------------------------------
+    base_name = os.path.splitext(os.path.basename(args.image))[0]
+    save_dir = "./masks"
+
+    def save_full_res_masks():
+        """Save masks based on current slider values."""
+        if not os.path.exists(save_dir):
+            os.makedirs(save_dir)
+
+        t1 = slider_t1.val
+        t2 = slider_t2.val
+        invert = state["invert"]
+
+        fg, mg, bg = compute_masks(depth_norm, t1, t2, invert_depth=invert)
+        fg_u8 = fg.astype(np.uint8) * 255
+        mg_u8 = mg.astype(np.uint8) * 255
+        bg_u8 = bg.astype(np.uint8) * 255
+
+        fg_path = os.path.join(save_dir, f"{base_name}_fg_mask.png")
+        mg_path = os.path.join(save_dir, f"{base_name}_mg_mask.png")
+        bg_path = os.path.join(save_dir, f"{base_name}_bg_mask.png")
+
+        cv2.imwrite(fg_path, fg_u8)
+        cv2.imwrite(mg_path, mg_u8)
+        cv2.imwrite(bg_path, bg_u8)
+
+        print("\nSaved FULL-RES masks:")
+        print(" ", fg_path)
+        print(" ", mg_path)
+        print(" ", bg_path)
+
+    # ------------------------------------------------------------
+    # EXIT HANDLING (Cmd+C, window close, SIGTERM)
+    # ------------------------------------------------------------
+    def handle_exit(*_):
+        save_full_res_masks()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, handle_exit)
+    signal.signal(signal.SIGTERM, handle_exit)
+
+    def on_close(event):
+        save_full_res_masks()
+
+    fig.canvas.mpl_connect("close_event", on_close)
+
+    # ------------------------------------------------------------
+    # GUI UPDATE
+    # ------------------------------------------------------------
     def update(_):
         t1 = slider_t1.val
         t2 = slider_t2.val
         invert = state["invert"]
 
         fg_p, mg_p, bg_p = compute_masks(preview_depth, t1, t2, invert_depth=invert)
-        new_overlay = make_overlay(preview_image, fg_p, mg_p, bg_p, alpha=args.alpha)
-
-        seg_im.set_data(new_overlay)
+        seg_im.set_data(make_overlay(preview_image, fg_p, mg_p, bg_p, alpha=args.alpha))
         fig.canvas.draw_idle()
-
-    def toggle_invert(_label):
-        state["invert"] = not state["invert"]
-        update(None)
 
     slider_t1.on_changed(update)
     slider_t2.on_changed(update)
+
+    def toggle_invert(_):
+        state["invert"] = not state["invert"]
+        update(None)
+
     check.on_clicked(toggle_invert)
 
-    # ------------------------------------------------------------
-    # Saving *full-resolution* masks
-    # ------------------------------------------------------------
-    base_name = os.path.splitext(os.path.basename(args.image))[0]
-    dir_name = "./masks"
-
+    # Keyboard save (optional)
     def on_key(event):
         if event.key == "s":
-            t1 = slider_t1.val
-            t2 = slider_t2.val
-            invert = state["invert"]
-
-            # Full-resolution masks
-            fg, mg, bg = compute_masks(depth_norm, t1, t2, invert_depth=invert)
-
-            fg_u8 = fg.astype(np.uint8) * 255
-            mg_u8 = mg.astype(np.uint8) * 255
-            bg_u8 = bg.astype(np.uint8) * 255
-
-            if not os.path.exists(dir_name):
-                os.makedirs(dir_name)
-
-            fg_path = os.path.join(dir_name, f"{base_name}_fg_mask.png")
-            mg_path = os.path.join(dir_name, f"{base_name}_mg_mask.png")
-            bg_path = os.path.join(dir_name, f"{base_name}_bg_mask.png")
-
-            cv2.imwrite(fg_path, fg_u8)
-            cv2.imwrite(mg_path, mg_u8)
-            cv2.imwrite(bg_path, bg_u8)
-
-            print("Saved FULL-RES masks:")
-            print(f"  {fg_path}")
-            print(f"  {mg_path}")
-            print(f"  {bg_path}")
+            save_full_res_masks()
 
     fig.canvas.mpl_connect("key_press_event", on_key)
 
     print("Controls:")
-    print("  - Use sliders to adjust depth thresholds.")
-    print("  - Tick 'Invert depth' if near/far look reversed.")
-    print("  - Press 's' to save full-resolution foreground/midground/background masks.")
+    print("  - Adjust sliders")
+    print("  - Press 's' to save masks manually")
+    print("  - Closing the window or Cmd+C will auto-save masks")
+    print("  - ~/Downloads/Figure_1.png deleted on startup")
 
     plt.show()
 
